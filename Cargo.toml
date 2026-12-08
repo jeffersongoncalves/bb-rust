@@ -25,10 +25,10 @@ self-replace = "1"
 terminal_size = "0.4"
 rpassword = "7"
 regex = "1"
-base64 = "0.22"
+base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 mockito = "1.7"
