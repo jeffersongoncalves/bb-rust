@@ -7,11 +7,11 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/0.1.0/bb-rust-0.1.0-x86_64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "6f6b2cbf802c38cbadbe3d1fb611ff2cb95e02a4217ae6b8a624d9b2d600aa3e"
     },
     "arm64": {
       "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/0.1.0/bb-rust-0.1.0-aarch64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "c1e97c4402a7a4273852664026b8bad7d26cf4d1775480742762a8859b0625fa"
     }
   },
   "bin": "bb.exe",
