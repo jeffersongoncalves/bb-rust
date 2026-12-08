@@ -1,0 +1,32 @@
+{
+  "version": "0.1.0",
+  "description": "Bitbucket Cloud from the terminal: pull requests, pipelines, branches, deployment environments and variables.",
+  "homepage": "https://github.com/jeffersongoncalves/bb-rust",
+  "license": "MIT",
+  "notes": "Installs as `bb`. Run `composer global remove jeffersongoncalves/bb-cli` first if you have the PHP version.",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/0.1.0/bb-rust-0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": ""
+    },
+    "arm64": {
+      "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/0.1.0/bb-rust-0.1.0-aarch64-pc-windows-msvc.zip",
+      "hash": ""
+    }
+  },
+  "bin": "bb.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/$version/bb-rust-$version-x86_64-pc-windows-msvc.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/jeffersongoncalves/bb-rust/releases/download/$version/bb-rust-$version-aarch64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "$url.sha256"
+    }
+  }
+}
