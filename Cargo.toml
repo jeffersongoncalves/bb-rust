@@ -1,6 +1,6 @@
 [package]
-name = "bb-rust"
-version = "0.1.1"
+name = "jeffersongoncalves-bb-rust"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Bitbucket Cloud from the terminal: pull requests, pipelines, branches, deployment environments and variables."
