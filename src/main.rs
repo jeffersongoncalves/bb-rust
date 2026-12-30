@@ -30,6 +30,14 @@ struct Cli {
     /// Disable ANSI output
     #[arg(long, global = true, hide = true)]
     no_ansi: bool,
+    /// Saved login to use (default: $BITBUCKET_PROFILE, else the one from auth:use)
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
+    profile: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -56,6 +64,21 @@ enum Command {
         /// Only check for updates without installing
         #[arg(long)]
         check: bool,
+    },
+    /// List the saved logins
+    #[command(name = "auth:list")]
+    AuthList,
+    /// Choose the login commands use by default
+    #[command(name = "auth:use")]
+    AuthUse {
+        /// Profile name (see auth:list)
+        name: String,
+    },
+    /// Delete a saved login from this computer
+    #[command(name = "auth:remove")]
+    AuthRemove {
+        /// Profile name (see auth:list)
+        name: String,
     },
     /// Log in through the browser with your own Bitbucket OAuth client
     #[command(name = "auth:login")]
@@ -312,7 +335,9 @@ fn main() -> ExitCode {
         let _ = Cli::command().print_help();
         return ExitCode::SUCCESS;
     };
-    match run(&out, command, !cli.no_interaction) {
+    match bitbucket::select_profile(cli.profile)
+        .and_then(|()| run(&out, command, !cli.no_interaction))
+    {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
@@ -354,9 +379,31 @@ fn expand_command(mut args: Vec<String>) -> Vec<String> {
 
 /// Credentials, then the repository: the order the PHP version failed in.
 fn client(project: &Project) -> Result<Client, String> {
-    let credentials = bitbucket::load_credentials().ok_or(bitbucket::NOT_AUTHENTICATED)?;
+    let credentials = bitbucket::load_credentials().ok_or_else(bitbucket::not_authenticated)?;
     let (workspace, repo_slug) = bitbucket::resolve_repository(project.project.as_deref())?;
     Ok(Client::new(credentials, &workspace, &repo_slug))
+}
+
+/// A first login becomes the active profile; a later one says how to switch.
+fn after_login(out: &Out) -> Result<(), String> {
+    let (name, active) = (bitbucket::profile(), bitbucket::active_profile());
+    if name == active {
+        return Ok(());
+    }
+    if bitbucket::profiles().iter().any(|(n, _)| *n == active) {
+        out.info(&format!(
+            "Profile {active} stays active. Switch with \"bb auth:use {name}\", or pass --profile={name}"
+        ));
+        return Ok(());
+    }
+    bitbucket::activate_profile(name)
+}
+
+fn require_profile(name: &str) -> Result<(), String> {
+    if bitbucket::profiles().iter().any(|(n, _)| n == name) {
+        return Ok(());
+    }
+    Err(bitbucket::no_such_profile(name))
 }
 
 fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
@@ -374,6 +421,47 @@ fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
             Ok(true)
         }
         Command::SelfUpdate { check } => Ok(self_update(out, check)),
+        Command::AuthList => {
+            let rows: Vec<_> = bitbucket::profiles()
+                .into_iter()
+                .map(|(name, credentials)| {
+                    let mark = if name == bitbucket::profile() {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    let (login, method) = match credentials {
+                        Credentials::ApiToken { username, .. } => (username, "API token"),
+                        Credentials::OAuth(tokens) => {
+                            (format!("client {}", tokens.client_id), "OAuth")
+                        }
+                    };
+                    vec![mark.into(), name, login, method.into()]
+                })
+                .collect();
+            render_table(out, &["", "Profile", "Login", "Method"], &rows);
+            Ok(true)
+        }
+        Command::AuthUse { name } => {
+            require_profile(&name)?;
+            bitbucket::activate_profile(&name)?;
+            out.info(&format!("Now using profile {name}"));
+            if let Some(other) = std::env::var("BITBUCKET_PROFILE")
+                .ok()
+                .filter(|p| !p.is_empty() && *p != name)
+            {
+                out.info(&format!(
+                    "BITBUCKET_PROFILE={other} still wins in this terminal"
+                ));
+            }
+            Ok(true)
+        }
+        Command::AuthRemove { name } => {
+            require_profile(&name)?;
+            bitbucket::remove_profile(&name)?;
+            out.info(&format!("Profile {name} deleted"));
+            Ok(true)
+        }
         Command::AuthLogin {
             client_id,
             client_secret,
@@ -411,6 +499,7 @@ fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
                 "Logged in. Session saved to {}",
                 bitbucket::config_path().display()
             ));
+            after_login(out)?;
             Ok(true)
         }
         Command::AuthSave {
@@ -428,10 +517,14 @@ fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
             let path = bitbucket::config_path().display().to_string();
             bitbucket::save_credentials(&username, &api_token)?;
             out.info(&format!("Credentials saved to {path}"));
+            after_login(out)?;
             Ok(true)
         }
         Command::AuthShow => {
-            match bitbucket::load_credentials().ok_or(bitbucket::NOT_AUTHENTICATED)? {
+            let credentials =
+                bitbucket::load_credentials().ok_or_else(bitbucket::not_authenticated)?;
+            out.two_column("Profile", bitbucket::profile());
+            match credentials {
                 Credentials::ApiToken {
                     username,
                     api_token,

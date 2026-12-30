@@ -2,15 +2,68 @@
 
 use crate::oauth::Tokens;
 use base64::Engine;
-use serde_json::{Map, Value};
-use std::cell::RefCell;
+use serde_json::{Map, Value, json};
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const BASE_URL: &str = "https://api.bitbucket.org/2.0";
 
-pub const NOT_AUTHENTICATED: &str =
-    "Not authenticated. Run \"bb auth:login\" or \"bb auth:save\" first.";
+/// The profile kept at the top level of the config file, where the PHP version
+/// had its only login. The others live under `profiles`.
+pub const DEFAULT_PROFILE: &str = "default";
+
+static PROFILE: OnceLock<String> = OnceLock::new();
+
+/// Fix the profile of this run: `--profile`, else `BITBUCKET_PROFILE`, else the
+/// one from `auth:use`. Only once, so an `auth:use` in another terminal cannot
+/// redirect a running command.
+pub fn select_profile(option: Option<String>) -> Result<(), String> {
+    let name = option
+        .or_else(|| std::env::var("BITBUCKET_PROFILE").ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(active_profile);
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "Invalid profile name \"{name}\". Use letters, digits, \"-\", \"_\" and \".\"."
+        ));
+    }
+    let _ = PROFILE.set(name);
+    Ok(())
+}
+
+pub fn profile() -> &'static str {
+    PROFILE.get().map_or(DEFAULT_PROFILE, String::as_str)
+}
+
+/// The profile `auth:use` picked.
+pub fn active_profile() -> String {
+    read_config()
+        .and_then(|c| Some(c.get("active_profile")?.as_str()?.to_string()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROFILE.into())
+}
+
+/// Message shown when a command needs credentials and none are saved.
+pub fn not_authenticated() -> String {
+    match profile() {
+        DEFAULT_PROFILE => {
+            "Not authenticated. Run \"bb auth:login\" or \"bb auth:save\" first.".into()
+        }
+        name => no_such_profile(name),
+    }
+}
+
+pub fn no_such_profile(name: &str) -> String {
+    format!(
+        "Profile \"{name}\" has no saved login. See \"bb auth:list\", or run \"bb auth:login --profile={name}\"."
+    )
+}
+
 const INVALID_CREDENTIALS: &str = "Invalid credentials. Check your email and API token. API tokens require your Atlassian account email, not your Bitbucket username.";
 
 const INVALID_SESSION: &str = "Bitbucket rejected the saved session. Run \"bb auth:login\" again.";
@@ -40,15 +93,110 @@ fn read_config() -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()
 }
 
-pub fn load_oauth() -> Option<Tokens> {
-    Tokens::from_json(read_config()?.get("oauth")?)
+/// What the config file holds for a profile.
+fn entry<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
+    match name {
+        DEFAULT_PROFILE => Some(config),
+        _ => config.get("profiles")?.get(name),
+    }
 }
 
-/// Saved credentials; None when the file is missing, malformed or incomplete.
+/// The object under `key`, created when missing.
+fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let slot = parent.entry(key).or_insert(Value::Null);
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot.as_object_mut().expect("just made an object")
+}
+
+/// Replace all a profile holds; None removes it.
+fn replace_entry(config: &mut Map<String, Value>, name: &str, fields: Option<Map<String, Value>>) {
+    match (name, fields) {
+        (DEFAULT_PROFILE, fields) => {
+            let old = std::mem::replace(config, fields.unwrap_or_default());
+            let shared = ["active_profile", "profiles"];
+            config.extend(
+                old.into_iter()
+                    .filter(|(k, _)| shared.contains(&k.as_str())),
+            );
+        }
+        (_, Some(fields)) => {
+            object(config, "profiles").insert(name.into(), Value::Object(fields));
+        }
+        (_, None) => {
+            object(config, "profiles").shift_remove(name);
+        }
+    }
+}
+
+/// Read, change and write the config file. A file that is there but unreadable
+/// is an error, not an empty one: it may hold every other profile.
+fn update_config(change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+    let path = config_path();
+    let mut config = match std::fs::read_to_string(&path) {
+        Ok(json) if !json.trim().is_empty() => match serde_json::from_str(&json) {
+            Ok(Value::Object(config)) => config,
+            // PHP writes an empty config as `[]`.
+            Ok(Value::Array(items)) if items.is_empty() => Map::new(),
+            _ => {
+                return Err(format!(
+                    "{} is not valid. Fix or delete it first.",
+                    path.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("Could not read {}: {e}", path.display()));
+        }
+        _ => Map::new(),
+    };
+    change(&mut config);
+    write_config(config).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
+pub fn load_oauth() -> Option<Tokens> {
+    Tokens::from_json(entry(&read_config()?, profile())?.get("oauth")?)
+}
+
+/// The profile's credentials; None when the file is missing, malformed or
+/// incomplete.
+pub fn load_credentials() -> Option<Credentials> {
+    parse_credentials(entry(&read_config()?, profile())?)
+}
+
+/// Every profile with a usable login, the default one first.
+pub fn profiles() -> Vec<(String, Credentials)> {
+    let Some(config) = read_config() else {
+        return Vec::new();
+    };
+    let named = config.get("profiles").and_then(Value::as_object);
+    std::iter::once((DEFAULT_PROFILE, &config))
+        .chain(named.into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
+        .filter_map(|(name, data)| Some((name.to_string(), parse_credentials(data)?)))
+        .collect()
+}
+
+pub fn activate_profile(name: &str) -> Result<(), String> {
+    update_config(|config| {
+        config.insert("active_profile".into(), name.into());
+    })
+}
+
+/// Forget a profile's login; the default one takes over if it was active.
+pub fn remove_profile(name: &str) -> Result<(), String> {
+    let was_active = active_profile() == name;
+    update_config(|config| {
+        replace_entry(config, name, None);
+        if was_active {
+            config.shift_remove("active_profile");
+        }
+    })
+}
+
 /// An `auth:login` session wins over an API token; `app_password` is the
 /// pre-API-token key, still accepted.
-pub fn load_credentials() -> Option<Credentials> {
-    let data = read_config()?;
+fn parse_credentials(data: &Value) -> Option<Credentials> {
     if !(data.is_object() || data.is_array()) {
         return None;
     }
@@ -66,29 +214,26 @@ pub fn load_credentials() -> Option<Credentials> {
     })
 }
 
-/// Save an API token, replacing any `auth:login` session.
+/// Save an API token, replacing the profile's `auth:login` session.
 pub fn save_credentials(username: &str, api_token: &str) -> Result<(), String> {
     let mut data = Map::new();
     data.insert("username".into(), username.into());
     data.insert("api_token".into(), api_token.into());
-    write_config(data)
+    update_config(|config| replace_entry(config, profile(), Some(data)))
 }
 
-/// Save an `auth:login` session next to whatever else is in the file.
+/// Save an `auth:login` session next to whatever else the profile holds.
 pub fn save_oauth(tokens: &Tokens) -> Result<(), String> {
-    let mut data = match read_config() {
-        Some(Value::Object(data)) => data,
-        _ => Map::new(),
-    };
-    data.insert("oauth".into(), tokens.to_json());
-    write_config(data)
+    update_config(|config| {
+        let fields = match profile() {
+            DEFAULT_PROFILE => config,
+            name => object(object(config, "profiles"), name),
+        };
+        fields.insert("oauth".into(), tokens.to_json());
+    })
 }
 
-fn write_config(data: Map<String, Value>) -> Result<(), String> {
-    try_write_config(data).map_err(|e| format!("Could not write {}: {e}", config_path().display()))
-}
-
-fn try_write_config(data: Map<String, Value>) -> std::io::Result<()> {
+fn write_config(data: Map<String, Value>) -> std::io::Result<()> {
     let path = config_path();
     if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
         let mut builder = std::fs::DirBuilder::new();
@@ -136,6 +281,8 @@ pub struct Client {
     credentials: RefCell<Credentials>,
     workspace: String,
     repo_slug: String,
+    /// With several profiles, where the first write goes; shown once.
+    destination: Cell<Option<String>>,
 }
 
 impl Client {
@@ -155,6 +302,10 @@ impl Client {
             credentials: RefCell::new(credentials),
             workspace: workspace.into(),
             repo_slug: repo_slug.into(),
+            destination: Cell::new(
+                (profiles().len() > 1)
+                    .then(|| format!("  [{}] {workspace}/{repo_slug}", profile())),
+            ),
         }
     }
 
@@ -200,6 +351,12 @@ impl Client {
     ) -> Result<String, String> {
         let url = self.url(endpoint);
         let auth = self.authorization()?;
+        if method != "GET" {
+            // On stderr: stdout is for the command's own output.
+            if let Some(destination) = self.destination.take() {
+                eprintln!("{destination}");
+            }
+        }
         let query = query.iter().map(|(k, v)| (*k, v.as_str()));
         macro_rules! with_headers {
             ($req:expr) => {
