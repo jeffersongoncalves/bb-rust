@@ -252,6 +252,47 @@ fn refreshes_an_expired_oauth_session_once() {
 }
 
 #[test]
+fn saves_a_rotated_refresh_token_unless_the_login_was_replaced() {
+    let list = |server: &mut ServerGuard| {
+        server
+            .mock("GET", format!("{REPO}/pullrequests").as_str())
+            .match_query(Matcher::Any)
+            .match_header("authorization", "Bearer new-access")
+            .with_body(r#"{"values": []}"#)
+            .create()
+    };
+    let tokens =
+        r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 7200}"#;
+
+    let mut server = Server::new();
+    let home = oauth_home(0);
+    server
+        .mock("POST", "/access_token")
+        .with_body(tokens)
+        .create();
+    list(&mut server);
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(config(&home)["oauth"]["refresh_token"], "new-refresh");
+
+    // An auth:save lands while the refresh is in flight.
+    let mut server = Server::new();
+    let home = oauth_home(0);
+    let path = home.join(".bb-cli").join("config.json");
+    server
+        .mock("POST", "/access_token")
+        .with_body_from_request(move |_| {
+            std::fs::write(&path, r#"{"username": "u", "api_token": "t"}"#).unwrap();
+            tokens.into()
+        })
+        .create();
+    list(&mut server);
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(config(&home), json!({"username": "u", "api_token": "t"}));
+}
+
+#[test]
 fn asks_for_a_new_login_when_the_oauth_session_is_dead() {
     let mut server = Server::new();
     server

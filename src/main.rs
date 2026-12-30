@@ -1162,7 +1162,8 @@ fn open_browser(url: &str) {
         c.arg(url);
         c
     };
-    let _ = cmd.status();
+    // Not waited for: xdg-open can stay in the foreground with the browser.
+    let _ = cmd.spawn();
 }
 
 fn self_update(out: &Out, check: bool) -> bool {

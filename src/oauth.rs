@@ -22,6 +22,8 @@ pub struct Tokens {
     pub refresh_token: String,
     /// Unix timestamp.
     pub expires_at: u64,
+    /// Random, set by each login: tells one saved login from another.
+    pub session_id: String,
 }
 
 impl Tokens {
@@ -38,6 +40,7 @@ impl Tokens {
             access_token: field("access_token")?,
             refresh_token: field("refresh_token")?,
             expires_at: data.get("expires_at").and_then(Value::as_u64).unwrap_or(0),
+            session_id: field("session_id").unwrap_or_default(),
         })
     }
 
@@ -48,6 +51,7 @@ impl Tokens {
             "access_token": self.access_token,
             "refresh_token": self.refresh_token,
             "expires_at": self.expires_at,
+            "session_id": self.session_id,
         })
     }
 
@@ -55,24 +59,45 @@ impl Tokens {
         now() + EXPIRY_MARGIN < self.expires_at
     }
 
+    /// This same login as it is in the config file now.
+    fn saved(&self) -> Option<Self> {
+        bitbucket::load_oauth().filter(|t| t.session_id == self.session_id)
+    }
+
     /// Exchange the refresh token for a new access token and save it.
     pub fn refresh(&self) -> Result<Self, String> {
-        // Another bb process may have refreshed already.
-        let saved = || bitbucket::load_oauth().filter(|t| t.is_fresh());
-        if let Some(tokens) = saved() {
-            return Ok(tokens);
+        // Start from the file: another bb process may have refreshed already,
+        // which also replaced the refresh token.
+        let current = self
+            .saved()
+            .ok_or("The saved login changed while this command was running. Run it again.")?;
+        if current.is_fresh() {
+            return Ok(current);
         }
         let form = [
             ("grant_type", "refresh_token"),
-            ("refresh_token", self.refresh_token.as_str()),
+            ("refresh_token", current.refresh_token.as_str()),
         ];
-        match request_tokens(&self.client_id, &self.client_secret, &form, &self.refresh_token) {
+        match request_tokens(&current.client_id, &current.client_secret, &form, &current.refresh_token) {
             Ok(tokens) => {
-                bitbucket::save_oauth(&tokens)?;
+                let tokens = Self {
+                    session_id: current.session_id.clone(),
+                    ..tokens
+                };
+                // Leave the file alone when auth:login or auth:save replaced
+                // the session meanwhile.
+                // ponytail: check then write, so a save in that same instant
+                // can still lose; a file lock if it ever matters.
+                if self
+                    .saved()
+                    .is_some_and(|t| t.refresh_token == current.refresh_token)
+                {
+                    bitbucket::save_oauth(&tokens)?;
+                }
                 Ok(tokens)
             }
-            // Lost a race against that other process.
-            Err(e) => saved().ok_or_else(|| {
+            // Lost a race against another refresh.
+            Err(e) => self.saved().filter(Self::is_fresh).ok_or_else(|| {
                 format!("Could not renew the Bitbucket session ({e}). If this persists, run \"bb auth:login\" again.")
             }),
         }
@@ -141,6 +166,7 @@ fn request_tokens(
                     .get("expires_in")
                     .and_then(Value::as_u64)
                     .unwrap_or(7200),
+            session_id: String::new(),
         }),
         _ => Err("Bitbucket returned no tokens".into()),
     }
@@ -170,8 +196,12 @@ pub fn login(
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
     ];
-    request_tokens(client_id, client_secret, &form, "")
-        .map_err(|e| format!("Bitbucket login failed: {e}"))
+    let tokens = request_tokens(client_id, client_secret, &form, "")
+        .map_err(|e| format!("Bitbucket login failed: {e}"))?;
+    Ok(Tokens {
+        session_id: state,
+        ..tokens
+    })
 }
 
 fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, String> {
