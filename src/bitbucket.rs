@@ -1,13 +1,19 @@
 //! Bitbucket Cloud API client, saved credentials and repository detection.
 
+use crate::oauth::Tokens;
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::io::Write;
 use std::path::PathBuf;
 
 const BASE_URL: &str = "https://api.bitbucket.org/2.0";
 
-pub const NOT_AUTHENTICATED: &str = "Not authenticated. Run \"bb auth:save\" first.";
+pub const NOT_AUTHENTICATED: &str =
+    "Not authenticated. Run \"bb auth:login\" or \"bb auth:save\" first.";
 const INVALID_CREDENTIALS: &str = "Invalid credentials. Check your email and API token. API tokens require your Atlassian account email, not your Bitbucket username.";
+
+const INVALID_SESSION: &str = "Bitbucket rejected the saved session. Run \"bb auth:login\" again.";
 
 /// Home directory the way the PHP version resolved it: HOME, then USERPROFILE,
 /// then HOMEDRIVE+HOMEPATH, then `~`.
@@ -25,30 +31,64 @@ pub fn config_path() -> PathBuf {
     PathBuf::from(format!("{}{sep}.bb-cli{sep}config.json", home()))
 }
 
-pub struct Credentials {
-    pub username: String,
-    pub api_token: String,
+pub enum Credentials {
+    ApiToken { username: String, api_token: String },
+    OAuth(Tokens),
+}
+
+fn read_config() -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()
+}
+
+pub fn load_oauth() -> Option<Tokens> {
+    Tokens::from_json(read_config()?.get("oauth")?)
 }
 
 /// Saved credentials; None when the file is missing, malformed or incomplete.
-/// `app_password` is the pre-API-token key, still accepted.
+/// An `auth:login` session wins over an API token; `app_password` is the
+/// pre-API-token key, still accepted.
 pub fn load_credentials() -> Option<Credentials> {
-    let data: Value = serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()?;
+    let data = read_config()?;
     if !(data.is_object() || data.is_array()) {
         return None;
+    }
+    if let Some(tokens) = data.get("oauth").and_then(Tokens::from_json) {
+        return Some(Credentials::OAuth(tokens));
     }
     let field = |k: &str| data.get(k).filter(|v| !v.is_null()).map(crate::text);
     let username = field("username").unwrap_or_default();
     let api_token = field("api_token")
         .or_else(|| field("app_password"))
         .unwrap_or_default();
-    (!username.is_empty() && !api_token.is_empty()).then_some(Credentials {
+    (!username.is_empty() && !api_token.is_empty()).then_some(Credentials::ApiToken {
         username,
         api_token,
     })
 }
 
-pub fn save_credentials(username: &str, api_token: &str) -> std::io::Result<()> {
+/// Save an API token, replacing any `auth:login` session.
+pub fn save_credentials(username: &str, api_token: &str) -> Result<(), String> {
+    let mut data = Map::new();
+    data.insert("username".into(), username.into());
+    data.insert("api_token".into(), api_token.into());
+    write_config(data)
+}
+
+/// Save an `auth:login` session next to whatever else is in the file.
+pub fn save_oauth(tokens: &Tokens) -> Result<(), String> {
+    let mut data = match read_config() {
+        Some(Value::Object(data)) => data,
+        _ => Map::new(),
+    };
+    data.insert("oauth".into(), tokens.to_json());
+    write_config(data)
+}
+
+fn write_config(data: Map<String, Value>) -> Result<(), String> {
+    try_write_config(data).map_err(|e| format!("Could not write {}: {e}", config_path().display()))
+}
+
+fn try_write_config(data: Map<String, Value>) -> std::io::Result<()> {
     let path = config_path();
     if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
         let mut builder = std::fs::DirBuilder::new();
@@ -57,16 +97,22 @@ pub fn save_credentials(username: &str, api_token: &str) -> std::io::Result<()> 
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dir)?;
     }
-    let mut data = Map::new();
-    data.insert("username".into(), username.into());
-    data.insert("api_token".into(), api_token.into());
-    std::fs::write(&path, crate::php_json_pretty(&Value::Object(data)))?;
+    // Write aside and rename: a token refresh may race with another bb reading the file.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = options
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(crate::php_json_pretty(&Value::Object(data)).as_bytes())
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 /// Message from a Bitbucket error body: `error.message` / `error` prefixed
@@ -87,21 +133,17 @@ pub fn error_message(status: u16, body: &Value) -> String {
 pub struct Client {
     base: String,
     agent: ureq::Agent,
-    auth: String,
+    credentials: RefCell<Credentials>,
     workspace: String,
     repo_slug: String,
 }
 
 impl Client {
-    pub fn new(credentials: &Credentials, workspace: &str, repo_slug: &str) -> Self {
+    pub fn new(credentials: Credentials, workspace: &str, repo_slug: &str) -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
             .build();
-        let token = base64::engine::general_purpose::STANDARD.encode(format!(
-            "{}:{}",
-            credentials.username, credentials.api_token
-        ));
         Self {
             base: std::env::var("BITBUCKET_API_BASE_URL")
                 .ok()
@@ -110,10 +152,31 @@ impl Client {
                 .trim_end_matches('/')
                 .to_string(),
             agent: config.into(),
-            auth: format!("Basic {token}"),
+            credentials: RefCell::new(credentials),
             workspace: workspace.into(),
             repo_slug: repo_slug.into(),
         }
+    }
+
+    /// Authorization header. Checked on every request, since `pipeline:wait`
+    /// can outlive an access token.
+    fn authorization(&self) -> Result<String, String> {
+        let mut credentials = self.credentials.borrow_mut();
+        Ok(match &mut *credentials {
+            Credentials::OAuth(tokens) => {
+                if !tokens.is_fresh() {
+                    *tokens = tokens.refresh()?;
+                }
+                format!("Bearer {}", tokens.access_token)
+            }
+            Credentials::ApiToken {
+                username,
+                api_token,
+            } => format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{api_token}"))
+            ),
+        })
     }
 
     /// `repositories/{workspace}/{repo}/{endpoint}`, or an absolute `next` URL as is.
@@ -136,12 +199,13 @@ impl Client {
         accept: &str,
     ) -> Result<String, String> {
         let url = self.url(endpoint);
+        let auth = self.authorization()?;
         let query = query.iter().map(|(k, v)| (*k, v.as_str()));
         macro_rules! with_headers {
             ($req:expr) => {
                 $req.header("Accept", accept)
                     .header("Content-Type", "application/json")
-                    .header("Authorization", &self.auth)
+                    .header("Authorization", &auth)
                     .query_pairs(query)
             };
         }
@@ -162,6 +226,9 @@ impl Client {
             .limit(256 * 1024 * 1024)
             .read_to_string()
             .map_err(|e| format!("HTTP request failed: {e}"))?;
+        if status == 401 && matches!(&*self.credentials.borrow(), Credentials::OAuth(_)) {
+            return Err(INVALID_SESSION.into());
+        }
         if status >= 400 {
             let body = serde_json::from_str(&text).unwrap_or(Value::Null);
             return Err(error_message(status, &body));

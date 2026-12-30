@@ -1,7 +1,8 @@
 mod bitbucket;
+mod oauth;
 mod out;
 
-use bitbucket::Client;
+use bitbucket::{Client, Credentials};
 use clap::{ArgAction, CommandFactory, Parser, Subcommand};
 use out::Out;
 use serde_json::{Value, json};
@@ -55,6 +56,25 @@ enum Command {
         /// Only check for updates without installing
         #[arg(long)]
         check: bool,
+    },
+    /// Log in through the browser with your own Bitbucket OAuth client
+    #[command(name = "auth:login")]
+    AuthLogin {
+        /// OAuth client ID (default: the saved one)
+        #[arg(long)]
+        client_id: Option<String>,
+        /// OAuth client secret (default: the saved one)
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Local port of the client's callback URL
+        #[arg(long, default_value_t = 8976)]
+        port: u16,
+        /// Only print the authorization URL
+        #[arg(long)]
+        no_browser: bool,
+        /// Prompt for missing client ID and secret
+        #[arg(long)]
+        interactive: bool,
     },
     /// Save Bitbucket credentials (email and API token)
     #[command(name = "auth:save")]
@@ -336,7 +356,7 @@ fn expand_command(mut args: Vec<String>) -> Vec<String> {
 fn client(project: &Project) -> Result<Client, String> {
     let credentials = bitbucket::load_credentials().ok_or(bitbucket::NOT_AUTHENTICATED)?;
     let (workspace, repo_slug) = bitbucket::resolve_repository(project.project.as_deref())?;
-    Ok(Client::new(&credentials, &workspace, &repo_slug))
+    Ok(Client::new(credentials, &workspace, &repo_slug))
 }
 
 fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
@@ -354,6 +374,45 @@ fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
             Ok(true)
         }
         Command::SelfUpdate { check } => Ok(self_update(out, check)),
+        Command::AuthLogin {
+            client_id,
+            client_secret,
+            port,
+            no_browser,
+            interactive,
+        } => {
+            let interactive = interactive && can_prompt;
+            let saved = bitbucket::load_oauth();
+            let client_id = option_or_prompt(
+                "client-id",
+                client_id.or_else(|| saved.as_ref().map(|t| t.client_id.clone())),
+                interactive,
+                || ask("OAuth client ID", None, false),
+            )?;
+            // A saved secret only belongs to its own client.
+            let saved_secret = saved
+                .filter(|t| t.client_id == client_id)
+                .map(|t| t.client_secret);
+            let client_secret = option_or_prompt(
+                "client-secret",
+                client_secret.or(saved_secret),
+                interactive,
+                || ask("OAuth client secret", None, true),
+            )?;
+            let tokens = oauth::login(&client_id, &client_secret, port, |url| {
+                out.two_column("Callback URL", &format!("http://localhost:{port}"));
+                println!("\n  Authorize bb in your browser:\n\n  {url}\n");
+                if !no_browser {
+                    open_browser(url);
+                }
+            })?;
+            bitbucket::save_oauth(&tokens)?;
+            out.info(&format!(
+                "Logged in. Session saved to {}",
+                bitbucket::config_path().display()
+            ));
+            Ok(true)
+        }
         Command::AuthSave {
             email,
             token,
@@ -367,18 +426,27 @@ fn run(out: &Out, command: Command, can_prompt: bool) -> Outcome {
                 ask("Bitbucket API token", None, true)
             })?;
             let path = bitbucket::config_path().display().to_string();
-            bitbucket::save_credentials(&username, &api_token)
-                .map_err(|e| format!("Could not write {path}: {e}"))?;
+            bitbucket::save_credentials(&username, &api_token)?;
             out.info(&format!("Credentials saved to {path}"));
             Ok(true)
         }
         Command::AuthShow => {
-            let credentials = bitbucket::load_credentials().ok_or(bitbucket::NOT_AUTHENTICATED)?;
-            out.two_column("Email", &credentials.username);
-            out.two_column(
-                "API Token",
-                &format!("********{}", last_chars(&credentials.api_token, 4)),
-            );
+            match bitbucket::load_credentials().ok_or(bitbucket::NOT_AUTHENTICATED)? {
+                Credentials::ApiToken {
+                    username,
+                    api_token,
+                } => {
+                    out.two_column("Email", &username);
+                    out.two_column(
+                        "API Token",
+                        &format!("********{}", last_chars(&api_token, 4)),
+                    );
+                }
+                Credentials::OAuth(tokens) => {
+                    out.two_column("Method", "OAuth");
+                    out.two_column("Client ID", &tokens.client_id);
+                }
+            }
             out.two_column(
                 "Config Path",
                 &bitbucket::config_path().display().to_string(),
@@ -1081,8 +1149,9 @@ fn read_description_file(path: Option<&str>) -> Result<Option<String>, String> {
 
 fn open_browser(url: &str) {
     let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Not `cmd /C start`: cmd would cut the URL at the first `&`.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
         c
     } else if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");
@@ -1093,7 +1162,8 @@ fn open_browser(url: &str) {
         c.arg(url);
         c
     };
-    let _ = cmd.status();
+    // Not waited for: xdg-open can stay in the foreground with the browser.
+    let _ = cmd.spawn();
 }
 
 fn self_update(out: &Out, check: bool) -> bool {

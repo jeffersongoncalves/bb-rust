@@ -42,6 +42,7 @@ fn command(server: &Server, home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bb"));
     cmd.args(args)
         .env("BITBUCKET_API_BASE_URL", server.url())
+        .env("BITBUCKET_OAUTH_BASE_URL", server.url())
         .env("BITBUCKET_PIPELINE_WAIT_INTERVAL", "0")
         .env("HOME", home)
         .env("COLUMNS", "80")
@@ -81,7 +82,9 @@ fn saves_and_shows_credentials() {
     let (code, out) = bb(&server, &home, &["auth:show"]);
     assert_eq!(code, 1);
     assert!(
-        out.contains("  ERROR  Not authenticated. Run \"bb auth:save\" first."),
+        out.contains(
+            "  ERROR  Not authenticated. Run \"bb auth:login\" or \"bb auth:save\" first."
+        ),
         "{out}"
     );
 
@@ -113,6 +116,210 @@ fn saves_and_shows_credentials() {
     assert!(out.contains(&line("Email", "testuser")), "{out}");
     assert!(out.contains(&line("API Token", "********1234")), "{out}");
     assert!(!out.contains("myapppassword"), "{out}");
+}
+
+/// A home with an OAuth session (and an API token it must win over).
+fn oauth_home(expires_at: u64) -> PathBuf {
+    let home = logged_in();
+    std::fs::write(
+        home.join(".bb-cli").join("config.json"),
+        json!({
+            "username": "testuser",
+            "api_token": "myapppassword1234",
+            "oauth": {
+                "client_id": "key",
+                "client_secret": "secret",
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "expires_at": expires_at,
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    home
+}
+
+fn config(home: &Path) -> Value {
+    let path = home.join(".bb-cli").join("config.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+// base64("key:secret")
+const CLIENT: &str = "Basic a2V5OnNlY3JldA==";
+
+#[test]
+fn logs_in_through_the_browser_callback() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let mut server = Server::new();
+    let home = logged_in();
+    let exchange = server
+        .mock("POST", "/access_token")
+        .match_header("authorization", CLIENT)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("grant_type".into(), "authorization_code".into()),
+            Matcher::UrlEncoded("code".into(), "the/code".into()),
+        ]))
+        .with_body(r#"{"access_token": "acc", "refresh_token": "ref", "expires_in": 7200}"#)
+        .create();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let port_arg = format!("--port={port}");
+    let mut child = command(
+        &server,
+        &home,
+        &[
+            "auth:login",
+            "--client-id=key",
+            "--client-secret=secret",
+            "--no-browser",
+            &port_arg,
+        ],
+    )
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut url = String::new();
+    while !url.contains("/authorize?") {
+        url.clear();
+        assert!(stdout.read_line(&mut url).unwrap() > 0, "no URL printed");
+    }
+    assert!(url.contains("client_id=key&response_type=code"), "{url}");
+    let state = url.trim().split_once("state=").unwrap().1;
+
+    let visit = |query: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET /?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(visit("code=evil&state=wrong").starts_with("HTTP/1.1 404"));
+    assert!(visit(&format!("state={state}&code=the%2Fcode")).starts_with("HTTP/1.1 200"));
+
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    exchange.assert();
+    let saved = config(&home);
+    assert_eq!(saved["oauth"]["access_token"], "acc");
+    assert_eq!(saved["oauth"]["refresh_token"], "ref");
+    assert_eq!(saved["api_token"], "myapppassword1234");
+
+    let (code, out) = bb(&server, &home, &["auth:show"]);
+    assert_eq!(code, 0);
+    assert!(out.contains(&line("Client ID", "key")), "{out}");
+    assert!(!out.contains("secret"), "{out}");
+}
+
+#[test]
+fn refreshes_an_expired_oauth_session_once() {
+    let mut server = Server::new();
+    let home = oauth_home(0);
+    let refresh = server
+        .mock("POST", "/access_token")
+        .match_header("authorization", CLIENT)
+        .match_body(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("grant_type".into(), "refresh_token".into()),
+            Matcher::UrlEncoded("refresh_token".into(), "old-refresh".into()),
+        ]))
+        .with_body(r#"{"access_token": "new-access", "expires_in": 7200}"#)
+        .expect(1)
+        .create();
+    let list = server
+        .mock("GET", format!("{REPO}/pullrequests").as_str())
+        .match_query(Matcher::Any)
+        .match_header("authorization", "Bearer new-access")
+        .with_body(r#"{"values": []}"#)
+        .expect(2)
+        .create();
+    for _ in 0..2 {
+        let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+        assert_eq!(code, 0, "{out}");
+    }
+    refresh.assert();
+    list.assert();
+    let saved = config(&home);
+    assert_eq!(saved["oauth"]["access_token"], "new-access");
+    // No new refresh token in the response: the old one stays.
+    assert_eq!(saved["oauth"]["refresh_token"], "old-refresh");
+}
+
+#[test]
+fn saves_a_rotated_refresh_token_unless_the_login_was_replaced() {
+    let list = |server: &mut ServerGuard| {
+        server
+            .mock("GET", format!("{REPO}/pullrequests").as_str())
+            .match_query(Matcher::Any)
+            .match_header("authorization", "Bearer new-access")
+            .with_body(r#"{"values": []}"#)
+            .create()
+    };
+    let tokens =
+        r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 7200}"#;
+
+    let mut server = Server::new();
+    let home = oauth_home(0);
+    server
+        .mock("POST", "/access_token")
+        .with_body(tokens)
+        .create();
+    list(&mut server);
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(config(&home)["oauth"]["refresh_token"], "new-refresh");
+
+    // An auth:save lands while the refresh is in flight.
+    let mut server = Server::new();
+    let home = oauth_home(0);
+    let path = home.join(".bb-cli").join("config.json");
+    server
+        .mock("POST", "/access_token")
+        .with_body_from_request(move |_| {
+            std::fs::write(&path, r#"{"username": "u", "api_token": "t"}"#).unwrap();
+            tokens.into()
+        })
+        .create();
+    list(&mut server);
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(config(&home), json!({"username": "u", "api_token": "t"}));
+}
+
+#[test]
+fn asks_for_a_new_login_when_the_oauth_session_is_dead() {
+    let mut server = Server::new();
+    server
+        .mock("POST", "/access_token")
+        .with_status(400)
+        .with_body(r#"{"error": "invalid_grant", "error_description": "Token revoked"}"#)
+        .create();
+    server
+        .mock("GET", format!("{REPO}/pullrequests").as_str())
+        .match_query(Matcher::Any)
+        .match_header("authorization", "Bearer old-access")
+        .with_status(401)
+        .create();
+
+    let home = oauth_home(0);
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT]);
+    assert_eq!(code, 1);
+    assert!(out.contains("Token revoked"), "{out}");
+    assert!(out.contains("run \"bb auth:login\" again"), "{out}");
+    assert_eq!(config(&home)["oauth"]["refresh_token"], "old-refresh");
+
+    let (code, out) = bb(&server, &oauth_home(u32::MAX.into()), &["pr:list", PROJECT]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("Bitbucket rejected the saved session. Run \"bb auth:login\" again."),
+        "{out}"
+    );
 }
 
 #[test]
