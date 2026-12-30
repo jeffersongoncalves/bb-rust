@@ -43,6 +43,29 @@ Coming from bb-cli? Run `composer global remove jeffersongoncalves/bb-cli` first
 
 ## Authentication
 
+Two ways in: a browser login that renews itself, or an API token that you replace when it expires (better for CI).
+
+### Browser login (OAuth)
+
+Create an OAuth client once, at `https://bitbucket.org/<workspace>/workspace/settings/oauth-clients`. Any workspace you administer works, even a personal one: the login acts as you, so it reaches the repositories you can already access.
+
+- **Grant types**: Authorization code and Refresh token
+- **Callback URL**: `http://localhost:8976`
+- **Scopes**: Repositories *Read*, Pull requests *Write*, Pipelines *Write*, plus Pipelines *Edit variables* for the variable commands
+
+Then log in with its client ID and secret:
+
+```console
+bb auth:login --interactive     # prompts for the ID and secret, then opens the browser
+bb auth:login                   # log in again with the saved client
+```
+
+Access tokens last two hours and `bb` renews them on its own. Port taken? Pass `--port=<port>` and use the same one in the callback URL. `--no-browser` only prints the authorization URL. For scripts, `--client-id` and `--client-secret` replace the prompts, but a secret typed there ends up in your shell history.
+
+The browser login wins over a saved API token; `bb auth:save` switches back to the token and removes the login and its client ID and secret from the config file.
+
+### API token
+
 Create an API token in Bitbucket under **Personal settings > Security > [API tokens](https://support.atlassian.com/bitbucket-cloud/docs/api-tokens/)** (*Create API token with scopes*, app **Bitbucket**). Write does not imply Read, so grant each scope you need:
 
 | Scope | Permission | Scope ID | Used by |
@@ -57,10 +80,10 @@ Create an API token in Bitbucket under **Personal settings > Security > [API tok
 ```console
 bb auth:save --email=you@example.com --token=ATATT...   # for scripts
 bb auth:save --interactive                              # or get prompted
-bb auth:show                                            # email, masked token, config path
+bb auth:show                                            # what is saved, token masked, and the config path
 ```
 
-API tokens authenticate with your **Atlassian account email**, not your Bitbucket username. Credentials live in `~/.bb-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS. Old files with an `app_password` key still work.
+API tokens authenticate with your **Atlassian account email**, not your Bitbucket username. Credentials (API token or OAuth session) live unencrypted in `~/.bb-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS. Old files with an `app_password` key still work.
 
 ## Usage
 
@@ -126,6 +149,7 @@ Commands can be abbreviated as long as they stay unambiguous: `bb pr:l`, `bb pip
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `BITBUCKET_API_BASE_URL` | `https://api.bitbucket.org/2.0` | API endpoint |
+| `BITBUCKET_OAUTH_BASE_URL` | `https://bitbucket.org/site/oauth2` | OAuth endpoint |
 | `BITBUCKET_PIPELINE_WAIT_INTERVAL` | `2` | Seconds between `pipeline:wait` polls |
 | `NO_COLOR` | | Disable colours (`--ansi` / `--no-ansi` force them on or off) |
 

@@ -1,6 +1,6 @@
 [package]
 name = "jeffersongoncalves-bb-rust"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Bitbucket Cloud from the terminal: pull requests, pipelines, branches, deployment environments and variables."
@@ -26,6 +26,8 @@ terminal_size = "0.4"
 rpassword = "7"
 regex = "1"
 base64 = "0.23"
+getrandom = "0.4"
+percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
