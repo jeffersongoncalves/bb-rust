@@ -83,7 +83,28 @@ bb auth:save --interactive                              # or get prompted
 bb auth:show                                            # what is saved, token masked, and the config path
 ```
 
-API tokens authenticate with your **Atlassian account email**, not your Bitbucket username. Credentials (API token or OAuth session) live unencrypted in `~/.bb-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS. Old files with an `app_password` key still work.
+API tokens authenticate with your **Atlassian account email**, not your Bitbucket username.
+
+### Several accounts
+
+One login already reaches every workspace that account can access. For more than one account, save each login under a profile name; both `auth:login` and `auth:save` take `--profile`:
+
+```console
+bb auth:login --profile=work --interactive
+bb auth:save --profile=client --email=you@client.com --token=ATATT...
+bb auth:list                       # * marks the one in use
+bb auth:use client                 # switch
+bb pr:list --profile=work          # only for this command
+bb auth:remove client              # delete the saved login
+```
+
+`--profile` wins over the `BITBUCKET_PROFILE` environment variable, which wins over `auth:use`. A login saved without `--profile` goes to the profile in use, `default` at first. With several profiles, commands that change something in Bitbucket print the profile and repository they write to on stderr.
+
+The browser login uses whichever account is signed in to Bitbucket in your browser. For another account, sign in to it first or open the printed URL in a private window.
+
+### Where it is saved
+
+Credentials (API token or OAuth session) live unencrypted in `~/.bb-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS. Old files with an `app_password` key still work.
 
 ## Usage
 
@@ -150,6 +171,7 @@ Commands can be abbreviated as long as they stay unambiguous: `bb pr:l`, `bb pip
 |----------|---------|---------|
 | `BITBUCKET_API_BASE_URL` | `https://api.bitbucket.org/2.0` | API endpoint |
 | `BITBUCKET_OAUTH_BASE_URL` | `https://bitbucket.org/site/oauth2` | OAuth endpoint |
+| `BITBUCKET_PROFILE` | | Saved login to use, see [Several accounts](#several-accounts) |
 | `BITBUCKET_PIPELINE_WAIT_INTERVAL` | `2` | Seconds between `pipeline:wait` polls |
 | `NO_COLOR` | | Disable colours (`--ansi` / `--no-ansi` force them on or off) |
 

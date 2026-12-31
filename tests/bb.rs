@@ -47,6 +47,7 @@ fn command(server: &Server, home: &Path, args: &[&str]) -> Command {
         .env("HOME", home)
         .env("COLUMNS", "80")
         .env_remove("NO_COLOR")
+        .env_remove("BITBUCKET_PROFILE")
         .stdin(Stdio::null());
     cmd
 }
@@ -320,6 +321,154 @@ fn asks_for_a_new_login_when_the_oauth_session_is_dead() {
         out.contains("Bitbucket rejected the saved session. Run \"bb auth:login\" again."),
         "{out}"
     );
+}
+
+fn save_token(server: &Server, home: &Path, email: &str, profile: &[&str]) -> String {
+    let email_arg = format!("--email={email}");
+    let mut args = vec!["auth:save", &email_arg, "--token=tok"];
+    args.extend(profile);
+    let (code, out) = bb(server, home, &args);
+    assert_eq!(code, 0, "{out}");
+    out
+}
+
+#[test]
+fn switches_between_profiles() {
+    let server = Server::new();
+    let home = home();
+    let who = |args: &[&str], env: Option<&str>| {
+        let mut cmd = command(&server, &home, &[&["auth:show"], args].concat());
+        if let Some(profile) = env {
+            cmd.env("BITBUCKET_PROFILE", profile);
+        }
+        String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned()
+    };
+
+    // The first login becomes the active one, whatever its name.
+    save_token(&server, &home, "one", &["--profile=one"]);
+    assert!(who(&[], None).contains(&line("Email", "one")));
+    let out = save_token(&server, &home, "two", &["--profile=two"]);
+    assert!(
+        out.contains("Profile one stays active. Switch with \"bb auth:use two\""),
+        "{out}"
+    );
+    save_token(&server, &home, "three", &["--profile=default"]);
+    assert_eq!(config(&home)["username"], "three");
+
+    // --profile, then BITBUCKET_PROFILE, then auth:use.
+    assert!(who(&[], None).contains(&line("Email", "one")));
+    assert!(who(&[], Some("two")).contains(&line("Email", "two")));
+    assert!(who(&["--profile=default"], Some("two")).contains(&line("Email", "three")));
+    let (code, out) = bb(&server, &home, &["auth:use", "two"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(who(&[], None).contains(&line("Email", "two")));
+    let (_, out) = bb(&server, &home, &["auth:list"]);
+    assert!(out.contains("|   | default | three | API token |"), "{out}");
+    assert!(out.contains("| * | two     | two   | API token |"), "{out}");
+
+    for args in [
+        &["auth:use", "nope"][..],
+        &["auth:remove", "nope"],
+        &["auth:show", "--profile=nope"],
+        &["pr:list", PROJECT, "--profile=nope"],
+    ] {
+        let (code, out) = bb(&server, &home, args);
+        assert_eq!(code, 1);
+        assert!(
+            out.contains("Profile \"nope\" has no saved login."),
+            "{out}"
+        );
+    }
+    let (code, out) = bb(&server, &home, &["auth:show", "--profile=a b"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("Invalid profile name"), "{out}");
+    // An unset variable in a script must not fall back to another account.
+    let (code, _) = bb(&server, &home, &["auth:show", "--profile="]);
+    assert_eq!(code, 1);
+
+    // Removing the active profile hands over to the default one.
+    let (code, out) = bb(&server, &home, &["auth:remove", "two"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(who(&[], None).contains(&line("Email", "three")));
+    let (code, _) = bb(&server, &home, &["auth:remove", "default"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        config(&home),
+        json!({"profiles": {"one": {"username": "one", "api_token": "tok"}}})
+    );
+}
+
+#[test]
+fn says_where_a_write_goes_when_there_are_several_profiles() {
+    let mut server = Server::new();
+    let home = logged_in();
+    server
+        .mock("POST", format!("{REPO}/pullrequests/1/approve").as_str())
+        .with_body("{}")
+        .create();
+    get(&mut server, "pullrequests", r#"{"values": []}"#);
+    let stderr = |args: &[&str]| {
+        let out = command(&server, &home, args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let approve = ["pr:approve", "1", PROJECT];
+    assert_eq!(stderr(&approve), "");
+    save_token(&server, &home, "two", &["--profile=two"]);
+    assert_eq!(
+        stderr(&approve).trim_end(),
+        "  [default] testworkspace/testrepo"
+    );
+    assert_eq!(stderr(&["pr:list", PROJECT]), "");
+}
+
+#[test]
+fn a_refresh_stays_in_its_own_profile() {
+    let mut server = Server::new();
+    let home = oauth_home(u32::MAX.into());
+    let mut data = config(&home);
+    let mut oauth = data["oauth"].clone();
+    oauth["expires_at"] = json!(0);
+    oauth["refresh_token"] = json!("other-refresh");
+    data["profiles"] = json!({"other": {"oauth": oauth}});
+    std::fs::write(home.join(".bb-cli").join("config.json"), data.to_string()).unwrap();
+    server
+        .mock("POST", "/access_token")
+        .match_body(Matcher::UrlEncoded(
+            "refresh_token".into(),
+            "other-refresh".into(),
+        ))
+        .with_body(
+            r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 7200}"#,
+        )
+        .create();
+    server
+        .mock("GET", format!("{REPO}/pullrequests").as_str())
+        .match_query(Matcher::Any)
+        .match_header("authorization", "Bearer new-access")
+        .with_body(r#"{"values": []}"#)
+        .create();
+    let (code, out) = bb(&server, &home, &["pr:list", PROJECT, "--profile=other"]);
+    assert_eq!(code, 0, "{out}");
+    let saved = config(&home);
+    assert_eq!(
+        saved["profiles"]["other"]["oauth"]["refresh_token"],
+        "new-refresh"
+    );
+    assert_eq!(saved["oauth"], data["oauth"]);
+    assert_eq!(saved["username"], "testuser");
+}
+
+#[test]
+fn does_not_overwrite_a_broken_config() {
+    let server = Server::new();
+    let home = logged_in();
+    let path = home.join(".bb-cli").join("config.json");
+    std::fs::write(&path, "{\"profiles\": ").unwrap();
+    let (code, out) = bb(&server, &home, &["auth:save", "--email=u", "--token=t"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("Fix or delete it first."), "{out}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"profiles\": ");
 }
 
 #[test]
